@@ -1,0 +1,147 @@
+LABORATORY WORK 12 — COMPLETE MICROSERVICE WITH CACHING
+========================================================
+
+Repository: https://github.com/oojoseph67/basics-backend-lab12-microservice-caching
+Initial code commit: 3cebb71
+(Final commit adds screenshots, these notes and removes the obsolete
+`version: '3.8'` attribute from docker-compose.yml.)
+
+WHAT WAS BUILT
+--------------
+Production-ready task microservice combining PostgreSQL persistence, a Caffeine
+read-through cache, health checks, structured request logging, centralized
+error handling and Prometheus metrics.
+
+Packages / files:
+- `models/Models.kt` — Task, CreateTaskRequest, ValidationError, ServiceResult,
+  LocalDateTimeSerializer
+- `database/Tasks.kt` + `DatabaseFactory.kt` — Exposed table + HikariCP
+- `repositories/PostgresTaskRepository.kt` — PostgreSQL CRUD
+- `cache/TaskCache.kt` — Caffeine cache:
+      expireAfterWrite 10 minutes, maximumSize 1000, recordStats()
+      get / put / invalidate / invalidateAll / getStats
+- `services/CachedTaskService.kt` — read-through caching:
+      getTask: cache hit -> return; cache miss -> repository.findById -> cache.put
+      create: repository.create + cache.put
+      update: repository.update + cache.put
+      delete: repository.delete + cache.invalidate
+      validation: blank title, title > 100, description > 1000, priority not in 1..5
+- `routes/TaskRoutes.kt` — /api/tasks CRUD with structured errors
+- `plugins/HealthRoutes.kt` — GET /health (DB check with `SELECT 1`),
+  GET /metrics/cache, GET /metrics (Prometheus scrape)
+- `plugins/Logging.kt` — Ktor CallLogging at INFO level with format
+  `METHOD /path -> STATUS`
+- `plugins/ErrorHandling.kt` — Ktor StatusPages:
+      IllegalArgumentException -> 400 ErrorResponse
+      Throwable -> 500 ErrorResponse (logged)
+      404 status -> ErrorResponse("Resource not found")
+- `Application.kt` — installs MicrometerMetrics (PrometheusMeterRegistry),
+  CallLogging, StatusPages, ContentNegotiation and routing
+- `Dockerfile`, `.dockerignore`, `docker-compose.yml` — same layout as Lab 11:
+  app (multi-stage Gradle 8.5 JDK17 build -> Temurin 17 JRE) + postgres:16
+  (healthcheck pg_isready, host 5433:5432, persistent volume)
+- `.github/workflows/ci.yml` — CI pipeline copied from Lab 11 (optional for
+  this lab); initial run 51634758656 completed successfully.
+
+NEW DEPENDENCIES (compared with Lab 7)
+--------------------------------------
+- io.ktor:ktor-server-status-pages:2.3.7
+- io.ktor:ktor-server-call-logging:2.3.7
+- io.ktor:ktor-server-metrics-micrometer:2.3.7
+- io.micrometer:micrometer-registry-prometheus:1.12.2
+- com.github.ben-manes.caffeine:caffeine:3.1.8
+
+HOW TO RUN
+----------
+    docker compose up --build -d
+    docker compose ps
+    curl http://localhost:8080/health
+    curl http://localhost:8080/metrics/cache
+    curl -X POST http://localhost:8080/api/tasks \
+      -H "Content-Type: application/json" \
+      -d '{"title":"Final Project","priority":5}'
+    curl http://localhost:8080/api/tasks/1
+    curl http://localhost:8080/metrics
+    docker compose logs app --tail=20
+    docker compose down
+
+VERIFIED BEHAVIOUR (see screenshots)
+------------------------------------
+- Image `lab-12-microservice-caching-app` built and started with Docker Compose:
+  lab-12-microservice-caching-app-1 (0.0.0.0:8080->8080) and
+  lab-12-microservice-caching-db-1 (postgres:16, healthy, 0.0.0.0:5433->5432).
+- GET /health -> HTTP 200
+  {"status":"UP","database":"UP","timestamp":1798159844467}
+- Cache demonstration (app container restarted first so cache is empty):
+  * POST /api/tasks {"title":"Final Project","priority":5} -> HTTP 201,
+    id 2, createdAt 2026-12-25T00:55:45.45212798
+  * 1st GET /api/tasks/1 -> HTTP 200 in 0.022626 s  (cache MISS, loaded from DB)
+  * 2nd GET /api/tasks/1 -> HTTP 200 in 0.009139 s  (cache HIT)
+  * GET /metrics/cache ->
+    {"hitCount":"1","missCount":"1","hitRate":"0.5","size":"2"}
+    (task 2 from create + task 1 loaded on first GET)
+- Validation (StatusPages/ServiceResult): POST {"title":"","priority":9} ->
+  HTTP 400
+  {"errors":[{"field":"title","message":"Title cannot be blank"},
+             {"field":"priority","message":"Priority must be between 1 and 5"}]}
+- Unknown task: GET /api/tasks/999 -> HTTP 404
+  {"error":"Resource not found","timestamp":...}  (StatusPages 404 handler;
+  the route also returns 404 for missing tasks)
+- GET /metrics -> Prometheus text exposition from Micrometer/Ktor, including:
+    ktor_http_server_requests_seconds_count{address="c823aca9550f:8080",method="GET",route="/health",status="200",...}
+    ktor_http_server_requests_seconds_count{...,route="/metrics/cache",status="200",...}
+    ktor_http_server_requests_seconds_count{...,route="/api/tasks/{id}",status="200",...}
+- CallLogging lines (docker compose logs app):
+    POST /api/tasks -> 201 Created
+    GET /api/tasks/1 -> 200 OK
+    GET /metrics/cache -> 200 OK
+    POST /api/tasks -> 400 Bad Request
+    GET /api/tasks/999 -> 404 Not Found
+    GET /metrics -> 200 OK
+
+SCREENSHOTS (IntelliJ window only)
+----------------------------------
+- screenshots/01-health-check.png       — Dockerfile open; terminal shows
+  `docker compose ps` (app + healthy db) and GET /health -> UP/UP, HTTP 200.
+- screenshots/02-cache-demo.png         — CachedTaskService.kt open; terminal
+  shows POST task (201), first and second cached GET (22.6 ms vs 9.1 ms) and
+  GET /metrics/cache hitCount 1 / missCount 1 / hitRate 0.5 / size 2.
+- screenshots/03-error-handling.png     — ErrorHandling.kt open; terminal shows
+  validation 400 with field errors and 404 JSON error response.
+- screenshots/04-prometheus-metrics.png — HealthRoutes.kt open; terminal shows
+  ktor_http_server_requests_seconds_count series from GET /metrics.
+- screenshots/05-request-logging.png    — Logging.kt open; terminal shows
+  CallLogging output from `docker compose logs app --tail=8`.
+
+DELIVERABLES CHECKLIST
+----------------------
+[x] PostgreSQL-backed task service with Exposed + HikariCP
+[x] Caffeine cache with TTL, max size and statistics
+[x] CachedTaskService read-through + invalidation on update/delete
+[x] GET /health checking DB connectivity
+[x] GET /metrics/cache returning real cache statistics
+[x] Prometheus /metrics endpoint via Micrometer
+[x] CallLogging request logging and StatusPages error handling
+[x] Dockerfile + docker-compose.yml (app + PostgreSQL), verified live
+[x] Screenshots of all features (IntelliJ window only)
+[x] README.md and notes.txt
+[x] Public GitHub repository pushed
+
+DEVIATIONS / NOTES
+------------------
+- `version: '3.8'` removed from docker-compose.yml (Docker Compose v5 warns
+  that it is obsolete and ignores it).
+- `/metrics/cache` serializes the stats map values as strings because it
+  responds with a Map<String, Any> through kotlinx.serialization in the
+  handout-style implementation.
+- Screenshots show a full Docker Compose deployment (not a jar run against a
+  standalone container); the app container was restarted before the cache demo
+  so the cache starts empty and the miss -> hit sequence is real.
+- As in Lab 7, the DB service publishes host port 5433 because host 5432 is
+  already used by a local PostgreSQL installation; inside Docker the app connects
+  to db:5432.
+- Task routes are not JWT-protected in this lab, following the handout's
+  curl examples for /api/tasks.
+- Initial implementation commit 3cebb71 already included a copy of the Lab 11
+  CI workflow, which passed on GitHub Actions (run 51634758656). The final
+  report commit triggers the same workflow again.
